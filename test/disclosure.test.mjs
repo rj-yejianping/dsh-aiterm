@@ -3,15 +3,18 @@
  *
  * These tests derive every expectation by hand from the task brief:
  * the 21 registered `aiterm_*` tools, their four groups, and the rule that a
- * group expansion is owned by one live Agent object and is only ever exposed
- * through the effective `tools.get(name, agent)` view.
+ * group expansion is owned by one live Agent object. A controller may drive the
+ * included Agent-scoped registry directly (identity checks need it) or be built
+ * from a bare effective `tools.get(name, agent)` view (direct callers); either
+ * way the catalogue only ever advertises names that view resolves to one of
+ * this plugin's own definitions.
  */
 
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import { DEFAULT_CONFIG, resolveConfig } from '../lib/host/config.js'
-import { createDisclosure } from '../lib/host/disclosure.js'
+import { createAgentToolRegistry, createDisclosure } from '../lib/host/disclosure.js'
 import { registerTools } from '../lib/host/tools.js'
 
 /** The 21 tools that exist in `lib/host/tools.js`, grouped by the brief. */
@@ -48,12 +51,15 @@ const agentAReplacement = { id: 'agent-a' }
  * - `get(name, agent)` is that Agent's effective view, which returns the same
  *   global definition unless a restriction hides it (`undefined`) or a
  *   scope-local registration shadows it (a different object).
+ * - `definitions` exposes the exact definition objects, so a test can register
+ *   them in an Agent-scoped registry and let identity decide ownership.
  * @param {{ hidden?: Map<object, Set<string>>, impostors?: Map<object, Set<string>>, throwForAgent?: boolean }} [options] scenario.
- * @returns {{ get(name: string, agent?: object): object | undefined }} fake service.
+ * @returns {{ get(name: string, agent?: object): object | undefined, definitions: Map<string, object> }} fake service.
  */
 function makeTools({ hidden = new Map(), impostors = new Map(), throwForAgent = false } = {}) {
   const definitions = new Map(ALL_TOOLS.map((name) => [name, Object.freeze({ name })]))
   return {
+    definitions,
     get(name, agent) {
       if (agent === undefined) return definitions.get(name)
       if (throwForAgent) throw new Error('tool view unavailable')
@@ -62,6 +68,21 @@ function makeTools({ hidden = new Map(), impostors = new Map(), throwForAgent = 
       return definitions.get(name)
     },
   }
+}
+
+/**
+ * Build the Agent-scoped registry a controller needs for identity checks.
+ *
+ * Registration stores the very objects the boundary double hands back, which is
+ * what lets the controller tell one of its own tools from a scope-local
+ * definition that shadows the same name.
+ * @param {{ definitions: Map<string, object> }} tools boundary double.
+ * @returns {ReturnType<typeof createAgentToolRegistry>} registry holding those definitions.
+ */
+function makeAgentRegistry(tools) {
+  const registry = createAgentToolRegistry()
+  for (const definition of tools.definitions.values()) registry.register(definition)
+  return registry
 }
 
 /**
@@ -248,6 +269,85 @@ test('forget collapses that Agent only, and a later expansion starts clean', () 
   disclosure.forget('agent-a')
 })
 
+test('forget also collapses the registry set the next model step reads', () => {
+  const tools = makeTools()
+  const registry = makeAgentRegistry(tools)
+  const disclosure = createDisclosure({ mode: 'progressive', registry, tools })
+
+  disclosure.attach(agentA)
+  disclosure.expand(agentA, 'session')
+  assert.deepEqual(
+    registry.getAll(agentA).map(({ name }) => name),
+    GROUPS.session,
+  )
+
+  // Clearing the expansion alone would leave a disposed Agent holding every
+  // schema it expanded, so the visible set has to collapse with it.
+  disclosure.forget(agentA)
+  assert.deepEqual(registry.getAll(agentA), [])
+  assert.equal(disclosure.isVisible(agentA, 'aiterm_list'), false)
+})
+
+test('the Agent-scoped registry keeps one set per Agent and rejects unknown names', () => {
+  const registry = createAgentToolRegistry()
+  const list = Object.freeze({ name: 'aiterm_list' })
+  const dispose = registry.register(list)
+
+  // The omitted-Agent view is the unscoped catalogue; a specific Agent only
+  // sees the set it was given, and nothing before that.
+  assert.equal(registry.get('aiterm_list'), list)
+  assert.deepEqual(registry.getAll(), [list])
+  assert.equal(registry.get('aiterm_list', agentA), undefined)
+  assert.deepEqual(registry.getAll(agentA), [])
+
+  registry.set(agentA, ['aiterm_list'])
+  assert.equal(registry.get('aiterm_list', agentA), list)
+  assert.equal(registry.get('aiterm_list', agentB), undefined)
+  registry.set(agentB, [])
+  assert.deepEqual(registry.getAll(agentB), [])
+
+  // Naming something this registry does not hold fails instead of silently
+  // advertising a tool the plugin never registered.
+  assert.throws(() => registry.set(agentA, ['aiterm_missing']), /unregistered tool "aiterm_missing"/)
+  // A rejected set leaves the previous one intact.
+  assert.equal(registry.get('aiterm_list', agentA), list)
+
+  // A stale disposer must not remove a newer definition under the same name.
+  const replacement = Object.freeze({ name: 'aiterm_list' })
+  const disposeReplacement = registry.register(replacement)
+  dispose()
+  assert.equal(registry.get('aiterm_list'), replacement)
+  assert.equal(registry.get('aiterm_list', agentA), replacement)
+  disposeReplacement()
+  assert.equal(registry.get('aiterm_list'), undefined)
+  assert.deepEqual(registry.getAll(agentA), [])
+
+  for (const invalid of [null, undefined, {}, { name: '' }, { name: 42 }]) {
+    assert.throws(() => registry.register(invalid), TypeError, String(invalid))
+  }
+})
+
+test('a resident entry stays visible to every Agent, expanded or not', () => {
+  const disclosure = createDisclosure({
+    mode: 'progressive',
+    tools: makeTools(),
+    resident: ['aiterm_discover'],
+  })
+
+  // The discovery entry is the one schema a collapsed Agent always carries.
+  assert.equal(disclosure.isVisible(agentA, 'aiterm_discover'), true)
+  assert.equal(disclosure.isVisible(agentA, 'aiterm_list'), false)
+  assert.deepEqual(disclosure.discover(agentA).expanded, [])
+  // It is a resident entry, not a business group member.
+  assert.equal(disclosure.discover(agentA).visible.includes('aiterm_discover'), false)
+
+  disclosure.expand(agentA, 'session')
+  assert.equal(disclosure.isVisible(agentA, 'aiterm_discover'), true)
+  assert.equal(disclosure.isVisible(agentA, 'aiterm_list'), true)
+  assert.equal(disclosure.isVisible(agentB, 'aiterm_list'), false)
+  assert.equal(disclosure.isVisible(agentB, 'aiterm_discover'), true)
+})
+
 test('names hidden by the effective Agent tool view are never advertised', () => {
   const hidden = new Map([[agentA, new Set(['aiterm_read', 'aiterm_history', 'aiterm_batch'])]])
   const disclosure = disclose('progressive', makeTools({ hidden }))
@@ -281,8 +381,12 @@ test('names hidden by the effective Agent tool view are never advertised', () =>
 })
 
 test('scope-local impostors shadowing an aiterm name are not advertised', () => {
-  const impostors = new Map([[agentA, new Set(['aiterm_list', 'aiterm_send'])]])
-  const disclosure = disclose('progressive', makeTools({ impostors }))
+  // Identity is only decidable against the Agent-scoped registry that holds this
+  // plugin's own definitions: a same-named definition from another scope must
+  // not be mistaken for one of ours.
+  const tools = makeTools({ impostors: new Map([[agentA, new Set(['aiterm_list', 'aiterm_send'])]]) })
+  const registry = makeAgentRegistry(tools)
+  const disclosure = createDisclosure({ mode: 'progressive', registry, tools })
 
   const found = disclosure.discover(agentA)
   assert.deepEqual(found.groups.find(({ group }) => group === 'session').tools, [
@@ -295,10 +399,21 @@ test('scope-local impostors shadowing an aiterm name are not advertised', () => 
   ])
   assert.equal(found.visible.includes('aiterm_list'), false)
   assert.equal(found.visible.includes('aiterm_send'), false)
+  // Reading the catalogue probes the full set and then restores this Agent's
+  // real one, so an unexpanded Agent is left with nothing.
+  assert.deepEqual(registry.getAll(agentA), [])
 
   const expanded = disclosure.expand(agentA, 'session')
+  assert.equal(expanded.ok, true)
   assert.equal(expanded.visible.includes('aiterm_list'), false)
   assert.equal(expanded.visible.includes('aiterm_send'), false)
+  // The expansion set names the group members (the gate is not a permission
+  // check); only the catalogue is identity-filtered, so the conflicting
+  // definitions stay out of what discovery advertises.
+  assert.deepEqual(
+    registry.getAll(agentA).map(({ name }) => name),
+    GROUPS.session,
+  )
 
   assert.deepEqual(groupMap(disclosure.discover(agentB)), GROUPS)
 })

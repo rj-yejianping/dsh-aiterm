@@ -5,15 +5,18 @@
  * boundary double for the Cordis context and the DSH `tools` service. The
  * double mirrors the runtime semantics this task depends on:
  *
- * - registrations are global and ordered;
- * - another Agent's restriction is applied to the effective view *before*
- *   `when` is evaluated, so a disclosure condition can never widen one;
- * - every conditional registration is resolved into one immutable per-step
- *   snapshot, so a tool expanded after preparation is only callable next step.
+ * - `ctx.tools.register()` takes one argument; there is no step-time `when`;
+ * - `ctx.tools.include(registry)` makes an Agent-scoped registry answer
+ *   `get(name, agent)` / `getAll(agent)` for the viewing Agent only;
+ * - another Agent's restriction is applied to that effective view *before* the
+ *   per-Agent set is read, so a disclosure expansion can never widen one;
+ * - a model step is one immutable snapshot of the effective view, so a tool
+ *   expanded after preparation is only callable next step.
  *
- * A final test uses the real `@deepseek-ai/dsh-tools` runtime when the
- * installation is resolvable (read-only import, no install mutation), because
- * the double is deliberately not the shipped implementation.
+ * A final section uses the real `@deepseek-ai/dsh-tools` runtime when the
+ * installation is resolvable (read-only import, no install mutation), mounting
+ * its own `NativeToolRegistry` root exactly like `dsh-tool-registry-native`,
+ * because the double is deliberately not the shipped implementation.
  */
 
 import assert from 'node:assert/strict'
@@ -32,30 +35,42 @@ const ORIGINAL_TOOLS = GROUP_ORDER.flatMap((group) => DISCLOSURE_GROUPS[group])
 
 const agentA = { id: 'agent-a' }
 const agentB = { id: 'agent-b' }
-const unknownAgent = { id: 'agent-unknown' }
 const modelSelection = Object.freeze({ provider: 'test-provider', model: 'test-model' })
 
 /**
  * Isolated Cordis/tools boundary double.
  *
  * `restrictions` maps an Agent to tool names that another (independent)
- * restriction hides from it; `get(name, agent)` returns `undefined` for those,
- * exactly like the real scope-local restriction. `get(name)` is the global
- * view used for definition-identity comparison by the disclosure controller.
+ * restriction hides from it, exactly like the real scope-local restriction: the
+ * name disappears from the effective view before any Agent-scoped registry is
+ * asked. `include(registry)` mirrors the shipped inclusion contract, so the
+ * registry this plugin includes is what answers per Agent.
  *
- * @param {{ mode?: string, restrictions?: Map<object, Set<string>> }} [options]
+ * @param {{ mode?: string, restrictions?: Map<object, Set<string>>, agents?: object[] }} [options]
+ *   `agents` are the Agents that already exist when the plugin loads (a resumed
+ *   session mints its Agent first), which the `agents` service lists.
  * @returns {any} harness with the fake context, plugin state and captured data.
  */
-function makeHarness({ mode = 'progressive', restrictions = new Map() } = {}) {
-  /** @type {Array<{ definition: any, options: Record<string, any>, dispose: () => void }>} */
+function makeHarness({ mode = 'progressive', restrictions = new Map(), agents = [] } = {}) {
+  /** @type {Array<{ definition: any, dispose: () => void }>} */
   const registrations = []
   const byName = new Map()
+  /** Included registries, in inclusion order; a registry is what answers per Agent. */
+  const inclusions = []
   const listeners = new Map()
   const effects = []
+  const seeded = [...agents]
+
+  /**
+   * @param {string} name tool name.
+   * @param {object} [agent] viewing Agent (omitted = the unscoped view).
+   * @returns {boolean} whether an independent restriction hides this name.
+   */
+  const restricted = (name, agent) => agent !== undefined && restrictions.get(agent)?.has(name) === true
 
   const tools = {
-    register(definition, options = {}) {
-      const entry = { definition, options, dispose: () => {} }
+    register(definition) {
+      const entry = { definition, dispose: () => {} }
       entry.dispose = () => {
         const index = registrations.indexOf(entry)
         if (index >= 0) registrations.splice(index, 1)
@@ -65,18 +80,43 @@ function makeHarness({ mode = 'progressive', restrictions = new Map() } = {}) {
       byName.set(definition.name, definition)
       return entry.dispose
     },
+    include(registry) {
+      inclusions.push(registry)
+      return () => {
+        const index = inclusions.indexOf(registry)
+        if (index >= 0) inclusions.splice(index, 1)
+      }
+    },
     get(name, agent) {
-      const definition = byName.get(name)
-      if (definition === undefined) return undefined
-      if (agent === undefined) return definition
-      if (restrictions.get(agent)?.has(name) === true) return undefined
-      return definition
+      if (restricted(name, agent)) return undefined
+      // Registrations first, then included registries, like the real layer order.
+      const own = byName.get(name)
+      if (own !== undefined) return own
+      for (const source of inclusions) {
+        const definition = source.get(name, agent)
+        if (definition !== undefined) return definition
+      }
+      return undefined
+    },
+    getAll(agent) {
+      /** @type {Map<string, any>} */
+      const visible = new Map()
+      const add = (definition) => {
+        if (!restricted(definition.name, agent)) visible.set(definition.name, definition)
+      }
+      for (const definition of byName.values()) add(definition)
+      for (const source of inclusions) for (const definition of source.getAll(agent)) add(definition)
+      return [...visible.values()]
     },
   }
 
+  const agentsService = { list: () => [...seeded] }
   const ctx = {
     tools,
     logger: { info() {}, warn() {}, error() {} },
+    get(service) {
+      return service === 'agents' ? agentsService : undefined
+    },
     effect(run, label) {
       const cleanup = run()
       effects.push({ label, cleanup })
@@ -99,12 +139,17 @@ function makeHarness({ mode = 'progressive', restrictions = new Map() } = {}) {
     ctx,
     tools,
     registrations,
+    inclusions,
     effects,
     listeners,
     restrictions,
     plugin: { config: { toolDisclosure: mode }, logger: ctx.logger },
     emit(event, payload) {
       for (const listener of listeners.get(event) ?? []) listener(payload)
+    },
+    /** Announce one Agent created after the plugin loaded, like the host does. */
+    attach(agent) {
+      this.emit('agent/created', { agent })
     },
     disposeEffect(label) {
       const record = effects.find((entry) => entry.label === label)
@@ -115,23 +160,24 @@ function makeHarness({ mode = 'progressive', restrictions = new Map() } = {}) {
 }
 
 /**
- * Simulate the real per-step resolution (`ToolsService#resolve`): restrictions
- * first, then every `when`, producing one immutable admitted set.
+ * The Agent-scoped registry this plugin included.
+ * @param {any} harness harness from {@link makeHarness}.
+ * @returns {any} included registry (`get`/`getAll`/`set`).
+ */
+function agentRegistry(harness) {
+  assert.equal(harness.inclusions.length, 1, 'progressive mode includes exactly one Agent-scoped registry')
+  return harness.inclusions[0]
+}
+
+/**
+ * Capture one immutable model step from the effective view, exactly like
+ * `ToolStep.capture()`: restrictions already applied, per-Agent set copied now.
  * @param {any} harness harness from {@link makeHarness}.
  * @param {object} agent preparing Agent.
  * @returns {Promise<{ names: string[], has(name: string): boolean, call(name: string, args?: object): Promise<any> }>} step snapshot.
  */
 async function prepare(harness, agent) {
-  const admitted = new Map()
-  const signal = new AbortController().signal
-  for (const { definition, options } of harness.registrations) {
-    if (harness.restrictions.get(agent)?.has(definition.name) === true) continue
-    if (options.when !== undefined) {
-      const enabled = await options.when({ agent, modelSelection, signal })
-      if (!enabled) continue
-    }
-    admitted.set(definition.name, definition)
-  }
+  const admitted = new Map(harness.tools.getAll(agent).map((definition) => [definition.name, definition]))
   return {
     names: [...admitted.keys()],
     has(name) {
@@ -144,16 +190,9 @@ async function prepare(harness, agent) {
         error.code = 'UNKNOWN_TOOL'
         throw error
       }
-      return definition.execute(args, { agent, modelSelection, signal })
+      return definition.execute(args, { agent, modelSelection, signal: new AbortController().signal })
     },
   }
-}
-
-/** @param {any} harness harness. @param {string} name tool name. @returns {any} registration entry. */
-function registration(harness, name) {
-  const entry = harness.registrations.find(({ definition }) => definition.name === name)
-  assert.ok(entry, `tool ${name} was not registered`)
-  return entry
 }
 
 test('full mode keeps 21 unconditional registrations and registers no discovery entry', async () => {
@@ -161,49 +200,63 @@ test('full mode keeps 21 unconditional registrations and registers no discovery 
   registerTools(harness.ctx, harness.plugin)
 
   assert.equal(harness.registrations.length, 21)
+  assert.equal(harness.inclusions.length, 0, 'full mode includes no Agent-scoped registry')
   assert.deepEqual(
     harness.registrations.map(({ definition }) => definition.name).sort(),
     [...ORIGINAL_TOOLS].sort(),
   )
-  for (const { definition, options } of harness.registrations) {
-    assert.equal(Object.hasOwn(options, 'when'), false, `${definition.name} must stay unconditional`)
-  }
   assert.equal(harness.tools.get(DISCOVER), undefined)
 
   const step = await prepare(harness, agentA)
   assert.deepEqual(step.names.sort(), [...ORIGINAL_TOOLS].sort())
-  // No condition means a direct (non-step) dispatch is still possible, which is
-  // the historical behaviour that must not regress.
-  for (const { options } of harness.registrations) assert.equal(options.when, undefined)
+  // Every registration is unconditional: a direct (non-step) dispatch still
+  // resolves it, which is the historical behaviour that must not regress.
+  for (const { definition } of harness.registrations) {
+    assert.equal(harness.tools.get(definition.name, agentA), definition, definition.name)
+  }
 })
 
-test('progressive mode registers a resident discovery entry and conditionals for the original tools', async () => {
+test('progressive mode includes one Agent-scoped registry and keeps the discovery entry resident', async () => {
   const harness = makeHarness({ mode: 'progressive' })
   registerTools(harness.ctx, harness.plugin)
 
-  assert.equal(harness.registrations.length, 22)
-  const discovery = harness.registrations.filter(({ definition }) => definition.name === DISCOVER)
-  assert.equal(discovery.length, 1)
-  // The entry is never part of a business group and is registered without a
-  // condition, so it stays resident from the first step.
-  assert.equal(ORIGINAL_TOOLS.includes(DISCOVER), false)
-  assert.equal(Object.hasOwn(discovery[0].options, 'when'), false)
-  assert.equal(typeof discovery[0].definition.parameters, 'object')
-  assert.equal(typeof discovery[0].definition.output.render, 'function')
+  // Nothing is registered straight into ctx.tools: one included registry owns
+  // the whole surface, so an Agent sees only the names its own set holds.
+  assert.deepEqual(harness.registrations, [])
+  const registry = agentRegistry(harness)
+  assert.deepEqual(
+    registry.getAll().map(({ name }) => name).sort(),
+    [...ORIGINAL_TOOLS, DISCOVER].sort(),
+  )
 
-  const original = harness.registrations.filter(({ definition }) => definition.name !== DISCOVER)
-  assert.equal(original.length, 21)
-  for (const { definition, options } of original) {
-    assert.equal(typeof options.when, 'function', `${definition.name} needs a step condition`)
-  }
+  // The entry is never part of a business group and is the resident member of
+  // every Agent set, so it stays visible from the first step.
+  assert.equal(ORIGINAL_TOOLS.includes(DISCOVER), false)
+  const discovery = registry.get(DISCOVER)
+  assert.equal(typeof discovery.parameters, 'object')
+  assert.equal(typeof discovery.output.render, 'function')
+
+  harness.attach(agentA)
+  assert.deepEqual(registry.getAll(agentA).map(({ name }) => name), [DISCOVER])
+  for (const name of ORIGINAL_TOOLS) assert.equal(registry.get(name, agentA), undefined, name)
 
   const first = await prepare(harness, agentA)
   assert.deepEqual(first.names, [DISCOVER])
+
+  // An Agent minted before this plugin loaded (a resumed session) is seeded from
+  // the `agents` service; a registry that never saw it would answer with nothing.
+  const preexisting = { id: 'agent-preexisting' }
+  const resumed = makeHarness({ mode: 'progressive', agents: [preexisting] })
+  registerTools(resumed.ctx, resumed.plugin)
+  assert.deepEqual(agentRegistry(resumed).getAll(preexisting).map(({ name }) => name), [DISCOVER])
+  assert.deepEqual((await prepare(resumed, preexisting)).names, [DISCOVER])
 })
 
 test('an expansion is per-Agent and only the next step snapshot sees the tools', async () => {
   const harness = makeHarness({ mode: 'progressive' })
   registerTools(harness.ctx, harness.plugin)
+  const registry = agentRegistry(harness)
+  harness.attach(agentA)
 
   const first = await prepare(harness, agentA)
   const summary = await first.call(DISCOVER)
@@ -218,10 +271,17 @@ test('an expansion is per-Agent and only the next step snapshot sees the tools',
   assert.deepEqual(opened.expanded, ['session'])
   assert.deepEqual(opened.visible, DISCLOSURE_GROUPS.session)
 
-  // Same step: the prepared admission set is immutable, so a tool expanded a
-  // moment ago is still not callable there.
+  // Same step: the admission set was captured before the expansion, so a tool
+  // expanded a moment ago is still not callable there.
   assert.equal(first.has('aiterm_list'), false)
   await assert.rejects(first.call('aiterm_list'), /UNKNOWN_TOOL/)
+
+  // The registry now holds exactly the resident entry plus the expanded group,
+  // which is the input of the next step.
+  assert.deepEqual(
+    registry.getAll(agentA).map(({ name }) => name).sort(),
+    [DISCOVER, ...DISCLOSURE_GROUPS.session].sort(),
+  )
 
   // Next step: exactly the selected group (plus the resident discovery entry).
   const second = await prepare(harness, agentA)
@@ -231,16 +291,13 @@ test('an expansion is per-Agent and only the next step snapshot sees the tools',
   }
   assert.equal(second.has('aiterm_list'), true)
 
-  // The step-time condition answers for the preparing Agent only.
-  const listWhen = registration(harness, 'aiterm_list').options.when
-  const signal = new AbortController().signal
-  const context = (agent) => ({ agent, modelSelection, signal })
-  assert.equal(await listWhen(context(agentA)), true)
-  assert.equal(await listWhen(context(agentB)), false)
-  assert.equal(await listWhen(context(unknownAgent)), false)
-  assert.equal(await listWhen(context(undefined)), false)
-  assert.equal(await listWhen({}), false)
-  assert.equal(await listWhen(null), false)
+  // The per-Agent set answers for the expanding Agent only: B, and an object
+  // reusing A's id, stay collapsed.
+  harness.attach(agentB)
+  assert.deepEqual(registry.getAll(agentB).map(({ name }) => name), [DISCOVER])
+  const replacement = { id: agentA.id }
+  assert.deepEqual(registry.getAll(replacement), [])
+  assert.deepEqual((await prepare(harness, replacement)).names, [])
 
   // B expands history independently; A's session expansion is unaffected.
   const bFirst = await prepare(harness, agentB)
@@ -260,11 +317,12 @@ test('an expansion is per-Agent and only the next step snapshot sees the tools',
   assert.deepEqual(again.expanded, ['session'])
 })
 
-test('the step-time condition fails closed for hostile Agent identities instead of throwing', async () => {
+test('per-Agent visibility fails closed for hostile Agent identities instead of throwing', async () => {
   const harness = makeHarness({ mode: 'progressive' })
   registerTools(harness.ctx, harness.plugin)
+  const registry = agentRegistry(harness)
+  harness.attach(agentA)
 
-  const when = registration(harness, 'aiterm_list').options.when
   const throwingId = Object.defineProperties({}, {
     id: {
       get() {
@@ -277,14 +335,8 @@ test('the step-time condition fails closed for hostile Agent identities instead 
       throw new Error('agent proxy exploded')
     },
   })
-  const throwingContextAgent = {
-    get agent() {
-      throw new Error('context.agent exploded')
-    },
-  }
 
   for (const [label, agent] of [
-    ['undefined', undefined],
     ['null', null],
     ['empty object', {}],
     ['empty id', { id: '' }],
@@ -294,22 +346,34 @@ test('the step-time condition fails closed for hostile Agent identities instead 
     ['throwing proxy', throwingProxy],
     ['function', function agent() {}],
   ]) {
-    let result
+    let all
     assert.doesNotThrow(() => {
-      result = when({ agent, modelSelection, signal: new AbortController().signal })
+      all = registry.getAll(agent)
     }, label)
-    assert.equal(result, false, label)
+    assert.deepEqual(all, [], label)
+    assert.equal(registry.get('aiterm_list', agent), undefined, label)
+    // An object that was never attached has no set at all, so its step is empty.
+    assert.deepEqual((await prepare(harness, agent)).names, [], label)
   }
-  assert.equal(when(undefined), false)
-  assert.equal(when(null), false)
-  assert.equal(when({}), false)
-  assert.equal(when(throwingContextAgent), false)
+
+  // The omitted-Agent view is the documented unscoped catalogue (restrictions
+  // and tool order must be able to name a tool before an Agent sees it), never a
+  // per-Agent admission.
+  assert.deepEqual(
+    registry.getAll().map(({ name }) => name).sort(),
+    [...ORIGINAL_TOOLS, DISCOVER].sort(),
+  )
+  // The Agent that did exist keeps its own, unchanged set.
+  assert.deepEqual(registry.getAll(agentA).map(({ name }) => name), [DISCOVER])
 })
 
 test('expanding a group never widens another independent restriction', async () => {
   const restrictions = new Map([[agentA, new Set(['aiterm_send', 'aiterm_close'])]])
   const harness = makeHarness({ mode: 'progressive', restrictions })
   registerTools(harness.ctx, harness.plugin)
+  const registry = agentRegistry(harness)
+  harness.attach(agentA)
+  harness.attach(agentB)
 
   const first = await prepare(harness, agentA)
   const summary = await first.call(DISCOVER)
@@ -323,11 +387,11 @@ test('expanding a group never widens another independent restriction', async () 
   assert.equal(opened.ok, true)
   assert.equal(opened.visible.includes('aiterm_send'), false)
 
-  // The disclosure gate itself is about expansion only, and it answers true for
-  // the hidden tool; the runtime restriction must still remove it before `when`
-  // is consulted, which is what the simulated step proves.
-  const sendWhen = registration(harness, 'aiterm_send').options.when
-  assert.equal(await sendWhen({ agent: agentA, modelSelection, signal: new AbortController().signal }), true)
+  // The disclosure set is about expansion only, so it does name the hidden tool;
+  // the independent restriction must still remove it from the effective view
+  // (which is what the next prepared step reads).
+  assert.equal(registry.get('aiterm_send', agentA)?.name, 'aiterm_send')
+  assert.equal(harness.tools.get('aiterm_send', agentA), undefined)
 
   const next = await prepare(harness, agentA)
   assert.equal(next.has('aiterm_list'), true)
@@ -341,39 +405,48 @@ test('expanding a group never widens another independent restriction', async () 
   assert.equal(bNext.has('aiterm_send'), true)
 })
 
-test('agent disposal forgets that Agent and plugin disposal clears the controller', async () => {
+test('agent disposal collapses that Agent and plugin disposal clears the controller', async () => {
   const harness = makeHarness({ mode: 'progressive' })
   registerTools(harness.ctx, harness.plugin)
+  const registry = agentRegistry(harness)
 
   assert.equal(harness.listeners.get('agent/disposed')?.length, 1)
+  assert.equal(harness.listeners.get('agent/created')?.length, 1)
 
+  harness.attach(agentA)
   const first = await prepare(harness, agentA)
   await first.call(DISCOVER, { group: 'session' })
   assert.equal((await prepare(harness, agentA)).has('aiterm_list'), true)
 
+  // Disposal must also collapse this Agent's registry set: the next step reads
+  // the registry, so leaving it alone would keep every expanded schema.
   harness.emit('agent/disposed', { agent: agentA })
+  assert.deepEqual(registry.getAll(agentA).map(({ name }) => name), [DISCOVER])
   const afterDisposal = await prepare(harness, agentA)
   assert.deepEqual(afterDisposal.names, [DISCOVER])
   const forgotten = await afterDisposal.call(DISCOVER)
   assert.deepEqual(forgotten.expanded, [])
 
   // B was never involved and keeps its own state.
+  harness.attach(agentB)
   const bFirst = await prepare(harness, agentB)
   await bFirst.call(DISCOVER, { group: 'history' })
   assert.equal((await prepare(harness, agentB)).has('aiterm_history'), true)
 
+  // Plugin unload: the controller refuses every call, and the inclusion that
+  // carried the schemas into ctx.tools is removed by the same effect chain.
   const dispose = harness.disposeEffect('aiterm: tool disclosure')
   dispose()
   dispose()
 
-  const discoverEntry = registration(harness, DISCOVER)
-  const refused = await discoverEntry.definition.execute({ group: 'session' }, { agent: agentB })
+  const discoverEntry = registry.get(DISCOVER)
+  const refused = await discoverEntry.execute({ group: 'session' }, { agent: agentB })
   assert.equal(refused.ok, false)
   assert.equal(refused.error, 'disposed')
   assert.deepEqual(refused.expanded, [])
 
-  const listWhen = registration(harness, 'aiterm_list').options.when
-  assert.equal(await listWhen({ agent: agentB, modelSelection, signal: new AbortController().signal }), false)
+  harness.disposeEffect('aiterm: agent-scoped tools')()
+  assert.deepEqual(harness.tools.getAll(agentB), [])
 })
 
 test('full mode gets the prompt section; progressive keeps the rules in the discovery entry only', () => {
@@ -420,20 +493,30 @@ test('full mode gets the prompt section; progressive keeps the rules in the disc
  * This imports the shipped Cordis/ToolsService modules read-only; it never
  * installs, reloads or mutates the running profile. The test is skipped when
  * DSH is not resolvable from this package (for example a plain CI checkout).
- * @returns {Promise<{ Context: any, ToolsService: any, createScope: any, origin: string } | null>} runtime.
+ * @returns {Promise<any | null>} runtime or null.
  */
 async function loadRealRuntime() {
+  /** Modules the characterization needs: the service, a native root, and its step. */
+  const specifiers = {
+    cordis: '@deepseek-ai/cordis',
+    tools: '@deepseek-ai/dsh-tools',
+    pipeline: '@deepseek-ai/dsh-tools/pipeline',
+    scope: '@deepseek-ai/dsh-scope',
+  }
   /** @type {Array<() => Promise<any>>} */
   const loaders = [
     async () => {
-      const cordis = await import('@deepseek-ai/cordis')
-      const tools = await import('@deepseek-ai/dsh-tools')
-      const scope = await import('@deepseek-ai/dsh-scope')
+      const loadedCordis = await import(specifiers.cordis)
+      const loadedTools = await import(specifiers.tools)
+      const loadedPipeline = await import(specifiers.pipeline)
+      const loadedScope = await import(specifiers.scope)
       return {
-        Context: cordis.Context,
-        ToolsService: tools.ToolsService,
-        createScope: scope.createScope,
-        validateJsonSchemaValue: tools.validateJsonSchemaValue,
+        Context: loadedCordis.Context,
+        ToolsService: loadedTools.ToolsService,
+        NativeToolRegistry: loadedPipeline.NativeToolRegistry,
+        ToolStep: loadedPipeline.ToolStep,
+        createScope: loadedScope.createScope,
+        validateJsonSchemaValue: loadedTools.validateJsonSchemaValue,
         origin: 'package resolution',
       }
     },
@@ -443,14 +526,17 @@ async function loadRealRuntime() {
     loaders.push(async () => {
       const require = createRequire(join(install, 'package.json'))
       const load = async (specifier) => import(pathToFileURL(require.resolve(specifier)).href)
-      const cordis = await load('@deepseek-ai/cordis')
-      const tools = await load('@deepseek-ai/dsh-tools')
-      const scope = await load('@deepseek-ai/dsh-scope')
+      const loadedCordis = await load('@deepseek-ai/cordis')
+      const loadedTools = await load('@deepseek-ai/dsh-tools')
+      const loadedPipeline = await load('@deepseek-ai/dsh-tools/pipeline')
+      const loadedScope = await load('@deepseek-ai/dsh-scope')
       return {
-        Context: cordis.Context,
-        ToolsService: tools.ToolsService,
-        createScope: scope.createScope,
-        validateJsonSchemaValue: tools.validateJsonSchemaValue,
+        Context: loadedCordis.Context,
+        ToolsService: loadedTools.ToolsService,
+        NativeToolRegistry: loadedPipeline.NativeToolRegistry,
+        ToolStep: loadedPipeline.ToolStep,
+        createScope: loadedScope.createScope,
+        validateJsonSchemaValue: loadedTools.validateJsonSchemaValue,
         origin: install,
       }
     })
@@ -471,7 +557,7 @@ test(
   'characterization: the real DSH tools runtime enforces the same admission',
   { skip: realRuntime === null ? 'real @deepseek-ai/dsh-tools is not resolvable from this checkout' : false },
   async () => {
-    const { Context, ToolsService, createScope, validateJsonSchemaValue } = realRuntime
+    const { Context, ToolsService, NativeToolRegistry, ToolStep, createScope, validateJsonSchemaValue } = realRuntime
     const root = new Context()
     root.provide('systemPrompt')
     root.set('systemPrompt', { tools() {} })
@@ -481,25 +567,26 @@ test(
       config: { toolDisclosure: 'progressive' },
       logger: root.logger ?? { info() {}, warn() {}, error() {} },
     })
+    // The production host mounts a native root (`dsh-tool-registry-native`); it
+    // is what makes `ctx.tools.get/getAll` answer per Agent at all.
+    root.tools.setRoot(new NativeToolRegistry())
 
-    const signal = new AbortController().signal
-    const resolve = (agent) => root.tools.resolve({ agent, modelSelection, signal })
-    const keys = (step, agent) => [...step.view(agent).keys()].sort()
+    const capture = (agent) => ToolStep.capture(root.tools, agent)
+    const names = (agent) => capture(agent).declarations.map(({ name }) => name).sort()
 
-    // Registration itself is characterized by the real service: it validated
-    // every output schema and accepted every condition.
-    const discoverDefinition = root.tools.get(DISCOVER, agentA)
-    assert.equal(discoverDefinition?.name, DISCOVER)
-    assert.equal(root.tools.get('aiterm_list', agentA)?.name, 'aiterm_list')
+    // The unscoped view still names every registration (restrictions and tool
+    // order resolve against it), while an Agent sees nothing before it is seeded.
+    assert.equal(root.tools.get('aiterm_list')?.name, 'aiterm_list')
+    assert.equal(root.tools.get('aiterm_list', agentA), undefined)
 
-    const first = await resolve(agentA)
-    assert.deepEqual(keys(first, agentA), [DISCOVER])
-    assert.equal(first.view(agentA).get('aiterm_list'), undefined)
-    // Conditional tools are unavailable to a direct (non-step) dispatch.
-    assert.equal(root.tools.executable('aiterm_list', agentA), undefined)
-    assert.equal(root.tools.executable('aiterm_list', agentA, first), undefined)
+    root.emit('agent/created', { agent: agentA })
+    assert.equal(root.tools.get(DISCOVER, agentA)?.name, DISCOVER)
+    assert.equal(root.tools.get('aiterm_list', agentA), undefined)
 
-    const discovered = first.view(agentA).get(DISCOVER)
+    const first = capture(agentA)
+    assert.deepEqual(first.declarations.map(({ name }) => name), [DISCOVER])
+
+    const discovered = root.tools.get(DISCOVER, agentA)
     const summary = await discovered.execute({}, { agent: agentA })
     assert.equal(summary.ok, true)
     assert.equal(summary.mode, 'progressive')
@@ -512,46 +599,46 @@ test(
     assert.equal(refused.ok, false)
     assert.equal(refused.error, 'missing-agent')
     assert.deepEqual(validateJsonSchemaValue(discovered.output.schema, refused), [])
-    // The same snapshot remains immutable after the expansion.
-    assert.equal(first.view(agentA).get('aiterm_list'), undefined)
+    // The first snapshot stays immutable after the expansion.
+    assert.deepEqual(first.declarations.map(({ name }) => name), [DISCOVER])
 
-    const second = await resolve(agentA)
-    assert.deepEqual(keys(second, agentA), [DISCOVER, ...DISCLOSURE_GROUPS.session].sort())
-    assert.equal(root.tools.executable('aiterm_list', agentA, second)?.name, 'aiterm_list')
-    assert.equal(second.view(agentA).get('aiterm_history'), undefined)
+    assert.deepEqual(names(agentA), [DISCOVER, ...DISCLOSURE_GROUPS.session].sort())
+    assert.equal(capture(agentA).declarations.some(({ name }) => name === 'aiterm_history'), false)
 
-    const bFirst = await resolve(agentB)
-    assert.deepEqual(keys(bFirst, agentB), [DISCOVER])
+    // Another Agent object starts collapsed even though the registry holds the
+    // whole surface.
+    root.emit('agent/created', { agent: agentB })
+    assert.deepEqual(names(agentB), [DISCOVER])
 
-    // A real agent-scoped restriction is applied to the effective view before
-    // the disclosure condition, so expansion cannot widen it and the catalogue
+    // A real Agent-scoped restriction is applied to the effective view before
+    // the Agent set is read, so expansion cannot widen it and the catalogue
     // cannot advertise the hidden name.
     const scope = createScope(root, agentA)
     try {
       scope.ctx.tools.restrict({ deny: ['aiterm_send'] })
-      const restricted = await resolve(agentA)
-      assert.equal(restricted.view(agentA).has('aiterm_send'), false)
-      const restrictedDiscover = restricted.view(agentA).get(DISCOVER)
+      assert.equal(root.tools.get('aiterm_send', agentA), undefined)
+      const restricted = capture(agentA)
+      assert.equal(restricted.declarations.some(({ name }) => name === 'aiterm_send'), false)
+      assert.equal(restricted.declarations.some(({ name }) => name === 'aiterm_list'), true)
+      const restrictedDiscover = root.tools.get(DISCOVER, agentA)
       const catalogue = await restrictedDiscover.execute({}, { agent: agentA })
       const sessionGroup = catalogue.groups.find(({ group }) => group === 'session')
       assert.equal(sessionGroup.tools.includes('aiterm_send'), false)
       const expanded = await restrictedDiscover.execute({ group: 'session' }, { agent: agentA })
+      assert.equal(expanded.ok, true)
       assert.equal(expanded.visible.includes('aiterm_send'), false)
+      // The restriction, not the disclosure catalogue, is the gate: the
+      // unrestricted view still offers the definition.
+      assert.equal(root.tools.get('aiterm_send')?.name, 'aiterm_send')
     } finally {
       await scope.dispose()
     }
 
-    // The production `agent/disposed` wiring is the real event bus here.
+    // The production `agent/disposed` wiring collapses the per-Agent set.
     root.emit('agent/disposed', { agent: agentA })
-    const afterDisposal = await resolve(agentA)
-    assert.deepEqual(keys(afterDisposal, agentA), [DISCOVER])
-    const forgotten = await afterDisposal.view(agentA).get(DISCOVER).execute({}, { agent: agentA })
+    assert.deepEqual(names(agentA), [DISCOVER])
+    const forgotten = await root.tools.get(DISCOVER, agentA).execute({}, { agent: agentA })
     assert.deepEqual(forgotten.expanded, [])
-
-    first.dispose()
-    second.dispose()
-    bFirst.dispose()
-    afterDisposal.dispose()
   },
 )
 
@@ -559,13 +646,13 @@ test(
  * Mount the plugin's progressive-mode tools on a fresh real DSH ToolsService.
  *
  * Two allow-list scenarios below are characterization tests for production
- * behavior that this change deliberately does not alter: an existing scope
+ * behavior this change deliberately does not alter: an existing scope
  * restriction is authoritative, including when its allow-list predates
  * `aiterm_discover`. They never install, reload or mutate the live profile.
- * @returns {any} a fresh real Context with the real tools service mounted.
+ * @returns {any} fresh real Context with the real tools service and a native root.
  */
 function makeRealProgressiveRoot() {
-  const { Context, ToolsService } = realRuntime
+  const { Context, ToolsService, NativeToolRegistry } = realRuntime
   const root = new Context()
   root.provide('systemPrompt')
   root.set('systemPrompt', { tools() {} })
@@ -574,6 +661,7 @@ function makeRealProgressiveRoot() {
     config: { toolDisclosure: 'progressive' },
     logger: root.logger ?? { info() {}, warn() {}, error() {} },
   })
+  root.tools.setRoot(new NativeToolRegistry())
   return root
 }
 
@@ -584,6 +672,7 @@ test(
     const { createScope } = realRuntime
     const root = makeRealProgressiveRoot()
     const agent = { id: 'agent-allowlist-legacy' }
+    root.emit('agent/created', { agent })
     const scope = createScope(root, agent)
     try {
       // The deployment's pre-existing allow-list: exactly the tool names that
@@ -592,16 +681,13 @@ test(
       scope.ctx.tools.restrict({ allow: ORIGINAL_TOOLS })
       assert.equal(ORIGINAL_TOOLS.includes(DISCOVER), false)
 
-      const step = await root.tools.resolve({ agent, modelSelection, signal: new AbortController().signal })
-      // The restriction removes the only always-resident entry...
+      // The restriction removes the only resident entry, and every remaining
+      // name belongs to an unexpanded group, so this Agent's view is empty.
+      // Progressive mode cannot fall back to full mode from inside the
+      // restricted Agent: adding the new name to the allow-list is the only
+      // migration that does not weaken the restriction.
       assert.equal(root.tools.get(DISCOVER, agent), undefined)
-      // ...and every original tool still fails its unexpanded step condition,
-      // so this Agent's snapshot is empty. Progressive mode cannot fall back to
-      // full mode from inside the restricted Agent: adding the new name to the
-      // allow-list is the only migration that does not weaken the restriction.
-      const names = [...step.view(agent).keys()]
-      assert.deepEqual(names, [])
-      assert.equal(step.view(agent).size, 0)
+      assert.deepEqual(root.tools.getAll(agent), [])
     } finally {
       await scope.dispose()
     }
@@ -615,6 +701,7 @@ test(
     const { createScope } = realRuntime
     const root = makeRealProgressiveRoot()
     const agent = { id: 'agent-allowlist-with-discover' }
+    root.emit('agent/created', { agent })
     const scope = createScope(root, agent)
     try {
       // Same allow-list plus the new resident entry; one session tool and the
@@ -623,11 +710,9 @@ test(
       const blocked = new Set(['aiterm_send', ...DISCLOSURE_GROUPS.automation])
       const allowed = [DISCOVER, ...ORIGINAL_TOOLS.filter((name) => !blocked.has(name))]
       scope.ctx.tools.restrict({ allow: allowed })
-      const resolve = () => root.tools.resolve({ agent, modelSelection, signal: new AbortController().signal })
 
-      const first = await resolve()
-      assert.deepEqual([...first.view(agent).keys()], [DISCOVER])
-      const discover = first.view(agent).get(DISCOVER)
+      assert.deepEqual(root.tools.getAll(agent).map(({ name }) => name), [DISCOVER])
+      const discover = root.tools.get(DISCOVER, agent)
 
       // Expansion reports only names that this Agent's restriction leaves
       // visible, so the hidden tool never leaks through the catalogue.
@@ -639,17 +724,16 @@ test(
       assert.equal(automation.ok, false)
       assert.equal(automation.error, 'no-visible-tools')
 
-      const second = await resolve()
       assert.deepEqual(
-        [...second.view(agent).keys()].sort(),
+        root.tools.getAll(agent).map(({ name }) => name).sort(),
         [DISCOVER, ...DISCLOSURE_GROUPS.session.filter((name) => name !== 'aiterm_send')].sort(),
       )
       // Including the discovery entry never widens the allow-list: the missing
       // tools are still absent after a group expansion.
       assert.equal(root.tools.get('aiterm_send', agent), undefined)
       assert.equal(root.tools.get('aiterm_batch', agent), undefined)
-      assert.equal(second.view(agent).has('aiterm_send'), false)
-      assert.equal(second.view(agent).has('aiterm_batch'), false)
+      assert.equal(root.tools.getAll(agent).some(({ name }) => name === 'aiterm_send'), false)
+      assert.equal(root.tools.getAll(agent).some(({ name }) => name === 'aiterm_batch'), false)
     } finally {
       await scope.dispose()
     }

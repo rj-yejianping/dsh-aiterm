@@ -147,29 +147,63 @@ function attachControlledSession(registry, { id = 'st-1', owner = 'owner-1', aiA
  * Isolated Cordis/tools registration boundary.
  *
  * `tools.register` captures definitions exactly like the real service;
- * `tools.get(name, agent)` returns the same definition for every Agent unless
- * no definition exists. The step resolver below applies `when` before building
- * one immutable per-step admission set, mirroring the shipped semantics that
- * Task 2 characterized against the real `ToolsService`.
- * @param {{ mode?: 'full' | 'progressive', registry: SessionRegistry }} options harness options.
+ * `tools.include(registry)` reproduces the shipped inclusion contract, so the
+ * Agent-scoped registry this plugin includes is what answers `get(name, agent)`
+ * and `getAll(agent)`. The step resolver below copies that effective view into
+ * one immutable snapshot, mirroring the shipped semantics that Task 2
+ * characterized against the real `ToolsService`.
+ * @param {{ mode?: 'full' | 'progressive', registry: SessionRegistry, agents?: object[] }} options harness options.
+ *   `agents` are the Agent objects that exist before the plugin loads.
  * @returns {any} harness.
  */
-function makeHarness({ mode = 'progressive', registry }) {
+function makeHarness({ mode = 'progressive', registry, agents = [] }) {
   const registrations = []
+  const byName = new Map()
+  const inclusions = []
   const effects = []
   const listeners = new Map()
+  const seeded = [...agents]
   const tools = {
-    register(definition, options = {}) {
-      const entry = { definition, options }
-      registrations.push(entry)
-      return () => {}
+    register(definition) {
+      registrations.push(definition)
+      byName.set(definition.name, definition)
+      return () => {
+        const index = registrations.indexOf(definition)
+        if (index >= 0) registrations.splice(index, 1)
+        if (byName.get(definition.name) === definition) byName.delete(definition.name)
+      }
     },
-    get(name) {
-      return registrations.find(({ definition }) => definition.name === name)?.definition
+    include(included) {
+      inclusions.push(included)
+      return () => {
+        const index = inclusions.indexOf(included)
+        if (index >= 0) inclusions.splice(index, 1)
+      }
+    },
+    get(name, agent) {
+      const own = byName.get(name)
+      if (own !== undefined) return own
+      for (const source of inclusions) {
+        const definition = source.get(name, agent)
+        if (definition !== undefined) return definition
+      }
+      return undefined
+    },
+    getAll(agent) {
+      const visible = new Map()
+      for (const definition of byName.values()) visible.set(definition.name, definition)
+      for (const source of inclusions) {
+        for (const definition of source.getAll(agent)) visible.set(definition.name, definition)
+      }
+      return [...visible.values()]
     },
   }
+  const agentsService = { list: () => [...seeded] }
   const ctx = {
     tools,
+    get(service) {
+      return service === 'agents' ? agentsService : undefined
+    },
     effect(run) {
       const cleanup = run()
       effects.push({ cleanup })
@@ -186,7 +220,9 @@ function makeHarness({ mode = 'progressive', registry }) {
   }
   registerTools(ctx, { config: { toolDisclosure: mode }, registry })
   return {
+    tools,
     registrations,
+    inclusions,
     effects,
     listeners,
     emit(event, payload) {
@@ -196,21 +232,16 @@ function makeHarness({ mode = 'progressive', registry }) {
 }
 
 /**
- * Resolve one immutable model step: apply every `when` condition.
+ * Capture one immutable model step from the effective view, exactly like
+ * `ToolStep.capture()`: the per-Agent set is copied now, so an expansion after
+ * this point can only land in the next step.
  * @param {any} harness harness from {@link makeHarness}.
  * @param {object} agent step Agent.
  * @returns {Promise<{ names: string[], has(name: string): boolean, call(name: string, args?: object): Promise<any> }>} step.
  */
 async function prepare(harness, agent) {
-  const admitted = new Map()
   const signal = new AbortController().signal
-  for (const { definition, options } of harness.registrations) {
-    if (options.when !== undefined) {
-      const enabled = await options.when({ agent, modelSelection: MODEL_SELECTION, signal })
-      if (!enabled) continue
-    }
-    admitted.set(definition.name, definition)
-  }
+  const admitted = new Map(harness.tools.getAll(agent).map((definition) => [definition.name, definition]))
   return {
     names: [...admitted.keys()],
     has(name) {
@@ -277,7 +308,8 @@ async function permissionMatrix(mode) {
   const registry = makeRegistry()
   const agent = { id: `owner-${mode}` }
   const { record, writes } = attachControlledSession(registry, { owner: agent.id })
-  const harness = makeHarness({ mode, registry })
+  // The Agent already exists when the plugin loads, like a resumed session.
+  const harness = makeHarness({ mode, registry, agents: [agent] })
   let step = await prepare(harness, agent)
   if (mode === 'progressive') step = await expandSession(harness, agent)
   else assert.equal(step.names.length, 21)
@@ -422,7 +454,7 @@ test('terminal owner (session id) and disclosure identity (Agent object) are ind
   const agentA = { id: ownerId }
   const agentSameId = { id: ownerId }
   const agentOther = { id: 'owner-other' }
-  const harness = makeHarness({ mode: 'progressive', registry })
+  const harness = makeHarness({ mode: 'progressive', registry, agents: [agentA, agentSameId, agentOther] })
 
   // A expands; its step sees the session tools.
   const aStep = await expandSession(harness, agentA)
@@ -474,7 +506,7 @@ test('discovery does not interrupt a running tool call and never restarts the re
   const { record } = attachControlledSession(registry, { id: 'st-wait', owner: ownerId })
   const agent = { id: ownerId }
   const other = { id: 'owner-other' }
-  const harness = makeHarness({ mode: 'progressive', registry })
+  const harness = makeHarness({ mode: 'progressive', registry, agents: [agent, other] })
   const step = await expandSession(harness, agent)
   const otherStep = await expandSession(harness, other)
 
@@ -551,22 +583,32 @@ test('ownerScopedRegistry keeps the permission gates for every real registry ent
  * @returns {Promise<any | null>} runtime or null.
  */
 async function loadRealRuntime() {
+  /** @type {Array<() => Promise<any>>} */
   const loaders = []
   const install = process.env.DSH_INSTALL_DIR
   if (typeof install === 'string' && install.length > 0) {
     loaders.push(async () => {
       const require = createRequire(join(install, 'package.json'))
-      return async (specifier) => import(pathToFileURL(require.resolve(specifier)).href)
+      const load = async (specifier) => import(pathToFileURL(require.resolve(specifier)).href)
+      return {
+        Context: (await load('@deepseek-ai/cordis')).Context,
+        ToolsService: (await load('@deepseek-ai/dsh-tools')).ToolsService,
+        NativeToolRegistry: (await load('@deepseek-ai/dsh-tools/pipeline')).NativeToolRegistry,
+        ToolStep: (await load('@deepseek-ai/dsh-tools/pipeline')).ToolStep,
+        createScope: (await load('@deepseek-ai/dsh-scope')).createScope,
+      }
     })
   }
-  loaders.push(async () => (specifier) => import(specifier))
-  for (const makeLoader of loaders) {
+  loaders.push(async () => ({
+    Context: (await import('@deepseek-ai/cordis')).Context,
+    ToolsService: (await import('@deepseek-ai/dsh-tools')).ToolsService,
+    NativeToolRegistry: (await import('@deepseek-ai/dsh-tools/pipeline')).NativeToolRegistry,
+    ToolStep: (await import('@deepseek-ai/dsh-tools/pipeline')).ToolStep,
+    createScope: (await import('@deepseek-ai/dsh-scope')).createScope,
+  }))
+  for (const load of loaders) {
     try {
-      const load = await makeLoader()
-      const cordis = await load('@deepseek-ai/cordis')
-      const tools = await load('@deepseek-ai/dsh-tools')
-      const scope = await load('@deepseek-ai/dsh-scope')
-      return { Context: cordis.Context, ToolsService: tools.ToolsService, createScope: scope.createScope }
+      return await load()
     } catch {
       // Try the next candidate; the characterization skips when none resolve.
     }
@@ -580,7 +622,7 @@ test(
   'characterization: a real Agent-scoped restriction is enforced before disclosure',
   { skip: realRuntime === null ? 'the installed DSH tools runtime is not resolvable from this checkout' : false },
   async () => {
-    const { Context, ToolsService, createScope } = realRuntime
+    const { Context, ToolsService, NativeToolRegistry, ToolStep, createScope } = realRuntime
     const registry = makeRegistry()
     const ownerId = 'owner-real-runtime'
     attachControlledSession(registry, { id: 'st-real', owner: ownerId })
@@ -589,18 +631,24 @@ test(
     root.set('systemPrompt', { tools() {} })
     new ToolsService(root)
     registerTools(root, { config: { toolDisclosure: 'progressive' }, registry })
+    // The production host mounts a native root, which is what makes
+    // `ctx.tools.get/getAll` answer per Agent.
+    root.tools.setRoot(new NativeToolRegistry())
     const agent = { id: ownerId }
+    root.emit('agent/created', { agent })
     const scope = createScope(root, agent)
     try {
       scope.ctx.tools.restrict({ deny: ['aiterm_send'] })
-      const first = await root.tools.resolve({ agent, modelSelection: MODEL_SELECTION, signal: new AbortController().signal })
-      const discovered = first.view(agent).get(DISCOVER)
+      // The restricted Agent starts with the resident entry only, then expands
+      // the session group through the resident entry.
+      assert.deepEqual(root.tools.getAll(agent).map(({ name }) => name), [DISCOVER])
+      const discovered = root.tools.get(DISCOVER, agent)
       await discovered.execute({ group: 'session' }, { agent })
-      const second = await root.tools.resolve({ agent, modelSelection: MODEL_SELECTION, signal: new AbortController().signal })
-      // The restriction wins: the disclosure condition would allow it, but the
-      // real effective view still removes the tool before `when` is consulted.
-      assert.equal(second.view(agent).has('aiterm_send'), false)
-      assert.equal(second.view(agent).has('aiterm_list'), true)
+      const second = ToolStep.capture(root.tools, agent)
+      // The restriction wins: the disclosure set would allow it, but the real
+      // effective view still removes the tool before a step declares it.
+      assert.equal(second.declarations.some(({ name }) => name === 'aiterm_send'), false)
+      assert.equal(second.declarations.some(({ name }) => name === 'aiterm_list'), true)
       assert.equal(root.tools.get('aiterm_send', agent), undefined)
       // The unrestricted registry still offers it, so the real gate is the
       // scope restriction, not the disclosure catalogue.
